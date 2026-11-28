@@ -59,9 +59,6 @@ _MRV2_IN_PROFILE_RUN: ContextVar[bool] = ContextVar("_MRV2_IN_PROFILE_RUN", defa
 _MEGA_MOE_TOKENS_PER_RANK_LIMIT = 16384
 _DISPATCH_FFN_COMBINE_TOKENS_PER_RANK_LIMIT = 512
 _MC2_TOKENS_PER_RANK_LIMIT = 512
-# An Ascend A2 server carries 8 NPUs, so an EP group larger than this spans
-# servers.
-_A2_NPUS_PER_SERVER = 8
 
 
 def _is_decode_only_node(vllm_config: VllmConfig) -> bool:
@@ -361,17 +358,11 @@ def _select_capacity_and_expert_density_moe_comm_method(
     if use_cann_megamoe(vllm_config):
         return MoECommType.FUSED_MC2
     if get_ascend_config().enable_fused_mc2 == 1 and get_ep_group().world_size <= 32:
-        # On A2 the fused path reaches peer ranks through the KFC CommContext,
-        # whose epHcclBuffer_ entries are populated only within one server:
-        # CANN fills just the local entry once the EP group spans servers
-        # (world_size > 8). Cross-server transport for dispatch_ffn_combine is
-        # not wired yet, so an A2 EP group that crosses servers must stay on
-        # the non-fused policy below instead of dereferencing an unregistered
-        # peer address.
-        a2_cross_server_unsupported = (
-            get_ascend_device_type() == AscendDeviceType.A2 and get_ep_group().world_size > _A2_NPUS_PER_SERVER
-        )
-        # On A2 the dispatch_ffn_combine operator only exists for the weight
+        # On A2 the fused path reaches the peers of the EP group through the
+        # KFC CommContext: same-server peers over IPC and cross-server peers
+        # over AI-RDMA inside the dispatch_ffn_combine kernels, so an EP group
+        # that spans servers is supported as well.
+        # The A2 dispatch_ffn_combine operator only exists for the weight
         # layouts built into ascend910b (W4A8, W8A8, BF16/unquantized). A draft
         # (MTP) MoE layer with another quant type must not select the fused
         # path: the aclnn lookup would fail on its first forward. Fall through
@@ -381,7 +372,7 @@ def _select_capacity_and_expert_density_moe_comm_method(
             and is_draft_model
             and draft_moe_quant_type not in A2_SUPPORT_DISPATCH_FFN_COMBINE_QUANT_TYPES
         )
-        if not (a2_cross_server_unsupported or a2_draft_quant_unsupported):
+        if not a2_draft_quant_unsupported:
             return MoECommType.FUSED_MC2
     num_experts = vllm_config.model_config.get_num_experts()
     ep_world_size = (
