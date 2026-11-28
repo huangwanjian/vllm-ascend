@@ -44,6 +44,7 @@
     #include "utils/block_epilogue_pertoken_v2.hpp"
     #include "utils/block_epilogue_pertoken_swiglu.hpp"
     #include "utils/hccl_shmem.hpp"
+    #include "utils/a2_cross_server.hpp"
     #include "utils/const_args.hpp"
     #include "utils/layout3d.hpp"
     #include "moe_init_routing_quant_v2/moe_init_routing_quant_v2_tiling.h"
@@ -241,10 +242,29 @@ private:
         #else
             if (params.symmetricPtr != nullptr && params.kfcSegmentSize > 0) {
                 shmem.initKfc(params.symmetricPtr, static_cast<int32_t>(params.rankSize), params.kfcSegmentSize);
+                // A2 cross-server transport: parse kfcContextAddr -> HcclA2CombineOpParam
+                // -> aiRMAInfo so cross-server cells can be posted over AI-RDMA.
+                crossCtx_.Init(params.symmetricPtr, static_cast<int32_t>(params.rankSize));
             }
         #endif
+        // AI-RDMA doorbell scratch, kept 4KB below the top of UB. The dispatch
+        // and combine code never uses this range while the RDMA posts run.
+        ubRdmaLocal_ = resource.ubBuf.template GetBufferByByte<uint64_t>(ArchTag::UB_SIZE - 4096);
+        ubRdmaLocal_.SetSize(4);
+        ubRdmaHead_ = resource.ubBuf.template GetBufferByByte<uint32_t>(ArchTag::UB_SIZE - 4096 + UB_ALIGN);
+        ubRdmaHead_.SetSize(8);
+        shmem.setCrossServer(&crossCtx_, ubRdmaLocal_, ubRdmaHead_);
         workspaceInfo = WorkspaceInfo(params);
-        peermemInfo = PeermemInfo(params, shmem);
+        int64_t segmentSize = static_cast<int64_t>(shmem.SegmentSize());
+        // Multi-flag KFC context: remote windows are mapped per direction and
+        // only cover winSize (the In window). Rebase the whole peermem layout
+        // to that window so TPE/flags/sync stay inside the mapped range.
+        if (crossCtx_.ready && crossCtx_.winSize > 0 &&
+            static_cast<int64_t>(crossCtx_.winSize) < segmentSize) {
+            segmentSize = static_cast<int64_t>(crossCtx_.winSize);
+            shmem.setSegmentSize(static_cast<size_t>(segmentSize));
+        }
+        peermemInfo = PeermemInfo(params, segmentSize);
         cumsumMM.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(workspaceInfo.ptrcumsumMM));
         gmA.SetGlobalBuffer(reinterpret_cast<__gm__ ElementA *>(workspaceInfo.ptrA));
         gmC.SetGlobalBuffer(reinterpret_cast<__gm__ ElementC *>(workspaceInfo.ptrC));
@@ -256,6 +276,11 @@ private:
         paddedExpertNumAligned = AlignUp(params.EP * params.expertPerRank + 1, ALIGN_128);
         tokenPerExpertLayout = Layout3D(paddedExpertNumAligned, params.expertPerRank);
         preSumBeforeRank.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(workspaceInfo.ptrSumBeforeRank));
+        // Reuse the (unused) workspace TPE slot for the cross-server D staging
+        // base; EP int32s only.
+        ptrStageBase_ = crossCtx_.ready
+                            ? reinterpret_cast<__gm__ int32_t *>(workspaceInfo.ptrTokenPerExpert)
+                            : nullptr;
         gmXActiveMask.SetGlobalBuffer(reinterpret_cast<__gm__ bool*>(params.ptrXActiveMask));
         
         isCombineV1 = true;
@@ -437,6 +462,13 @@ private:
             tmpBuffer1,
             {U16(EP), U16((expertPerRank) * sizeof(int32_t)), 0, 0}
         );
+        // Wait for the DMA to land. The caller releases the other AIV cores
+        // with a SyncAll right after this returns and they signal the AIC,
+        // which reads the cumsum with scalar loads: without this wait the
+        // signal can overtake the DMA and the AIC computes on an uninitialized
+        // row count (seen as M = maxOutputSize on EP16).
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
     }
 
     CATLASS_DEVICE
@@ -672,9 +704,6 @@ private:
             }
             AscendC::GlobalTensor<int32_t> srcAddress;
             srcAddress.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(shmem() + localTokenPerExpertOffset));
-            AscendC::GlobalTensor<int32_t> dstAddress;
-            __gm__ void* dstPeermemPtr = shmem(localTokenPerExpertOffset, coreIdx);
-            dstAddress.SetGlobalBuffer((__gm__ int32_t * )dstPeermemPtr);
 
             AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
             using TType = Gemm::GemmType<int32_t, layout::RowMajor>;
@@ -682,11 +711,11 @@ private:
             using CopyUbToGm = Epilogue::Tile::CopyUb2Gm<ArchTag, TType>;
             CopyGmToUb copyGmToUb;
             CopyUbToGm copyUbToGm;
-            
+
             AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
-            
-            copyGmToUb(tmpBuffer, srcAddress[0], 
-                layout::RowMajor{ 1, numPerCore}, 
+
+            copyGmToUb(tmpBuffer, srcAddress[0],
+                layout::RowMajor{ 1, numPerCore},
                 layout::RowMajor{1, numPerCore});
 
             AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
@@ -694,9 +723,31 @@ private:
             AscendC::Adds(tmpBuffer, tmpBuffer, 0x800000, numPerCore);
             AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
             AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
-            copyUbToGm(dstAddress[0], tmpBuffer, 
-                layout::RowMajor{ 1, numPerCore}, 
-                layout::RowMajor{1, numPerCore});
+            // Same server: IPC direct write; cross server: A2 direct peer
+            // writes do not land, so stage the row in the local Out window and
+            // post it with AI-RDMA (source LOCAL_OUTPUT -> peer REMOTE_INPUT).
+            if (!(crossCtx_.ready && crossCtx_.CrossServer(dstEpIdx))) {
+                AscendC::GlobalTensor<int32_t> dstAddress;
+                dstAddress.SetGlobalBuffer(
+                    reinterpret_cast<__gm__ int32_t *>(shmem(localTokenPerExpertOffset, dstEpIdx)));
+                copyUbToGm(dstAddress[0], tmpBuffer, layout::RowMajor{ 1, numPerCore},
+                           layout::RowMajor{1, numPerCore});
+            } else {
+                AscendC::GlobalTensor<int32_t> outTpe;
+                outTpe.SetGlobalBuffer(
+                    reinterpret_cast<__gm__ int32_t *>(crossCtx_.LocalOut() + localTokenPerExpertOffset));
+                copyUbToGm(outTpe[0], tmpBuffer, layout::RowMajor{ 1, numPerCore},
+                           layout::RowMajor{1, numPerCore});
+                AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
+                AscendC::PipeBarrier<PIPE_ALL>();
+                DffcA2::AivRdmaPostSend(
+                    reinterpret_cast<GM_ADDR>(crossCtx_.LocalOut() + localTokenPerExpertOffset),
+                    reinterpret_cast<GM_ADDR>(crossCtx_.In(dstEpIdx) + localTokenPerExpertOffset),
+                    static_cast<uint64_t>(dstEpIdx), static_cast<uint64_t>(numPerCore) * sizeof(int32_t),
+                    crossCtx_.qp, ubRdmaLocal_, ubRdmaHead_);
+                AscendC::PipeBarrier<PIPE_ALL>();
+            }
             AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
             AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
         }
@@ -705,7 +756,18 @@ private:
                 int32_t intPer512 = CACHE_LINE / sizeof(int);
                 for(int32_t checkIdx = 0; checkIdx < paddedExpertNumAligned; checkIdx += intPer512) {
                     __gm__ int32_t* sync_check = reinterpret_cast<__gm__ int32_t*>(shmem() + peermemInfo.offsetPeerTokenPerExpert) + tokenPerExpertLayout(dstEpIdx, 0, checkIdx);
-                    gm_signal_wait_until_ne(sync_check, 0);
+                    if (crossCtx_.ready) {
+                        // Cross-server rows travel over AI-RDMA and the sender
+                        // adds the 0x800000 marker to every entry, so
+                        // "non-zero" means "row landed". Going on with a row
+                        // that has not landed would turn its zeros into large
+                        // negative counts: bound the wait and fail loudly.
+                        if (!gm_signal_wait_until_ne_try(sync_check, 0, 3ULL * 1000ULL * 1000ULL * 50ULL)) {
+                            AscendC::Trap();
+                        }
+                    } else {
+                        gm_signal_wait_until_ne(sync_check, 0);
+                    }
                 }
                 AscendC::DataCopy(tmpBuffer, tokenPerExpert[tokenPerExpertLayout(dstEpIdx, 0, 0)], numPerCore);
                 AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
@@ -798,6 +860,104 @@ private:
     }
 
 
+    // Cross-node dispatch push: receiver-side row offsets for a destination.
+    // Fills dstCum[i * alignedEpr + j] = Sum_{i' <= i} T[i'][dstRank][j], the
+    // TPE column owned by dstRank cumsum'd along the source dimension. This is
+    // the same quantity dstRank computes as its own cumsumMM, so a sender can
+    // place its rows exactly where the destination's dispatch loop reads them.
+    CATLASS_DEVICE
+    void GetColumnCumsumForDst(Params const &params, AscendC::LocalTensor<int32_t> &dstCum, int32_t dstRank)
+    {
+        const int32_t alignedEpr = (params.expertPerRank + 7) / 8 * 8;
+        AscendC::DataCopyPad(
+            dstCum, tokenPerExpert[dstRank * params.expertPerRank],
+            {static_cast<uint16_t>(params.EP), static_cast<uint16_t>(params.expertPerRank * sizeof(int32_t)),
+             static_cast<uint16_t>((paddedExpertNumAligned - params.expertPerRank) * sizeof(int32_t)),
+             static_cast<uint16_t>((alignedEpr - params.expertPerRank) * sizeof(int32_t))},
+            {});
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
+        for (int32_t i = 1; i < params.EP; ++i) {
+            AscendC::Add(dstCum[i * alignedEpr], dstCum[i * alignedEpr], dstCum[(i - 1) * alignedEpr],
+                         params.expertPerRank);
+            AscendC::PipeBarrier<PIPE_V>();
+        }
+        // The push loop reads these values with scalar GetValue.
+        AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+    }
+
+    CATLASS_DEVICE
+    int32_t WaitFlagValue(GM_ADDR flagAddr, AscendC::LocalTensor<int32_t> &ub, uint64_t timeoutCycles)
+    {
+        AscendC::GlobalTensor<int32_t> g;
+        g.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(flagAddr));
+        const int64_t start = AscendC::GetSystemCycle();
+        for (uint32_t poll = 0;; ++poll) {
+            AscendC::DataCopy(ub, g, 8);
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
+            const int32_t v = ub.GetValue(0);
+            if (v != 0) {
+                return v;
+            }
+            if (((poll & 1023U) == 1023U) &&
+                static_cast<uint64_t>(AscendC::GetSystemCycle() - start) >= timeoutCycles) {
+                return 0;
+            }
+        }
+    }
+
+    // The combine epilogue staged the rows of every cross-server destination in
+    // this rank's Out window at exactly the row offsets that destination reads
+    // them from in its own In window. Each core owns one destination rank and
+    // posts one AI-RDMA WRITE per (dst, group) cell (source LOCAL_OUTPUT ->
+    // peer REMOTE_INPUT). Self / same-server rows were written in place by the
+    // epilogue (outAt), and the V2 status posted later rides the same QP, so a
+    // destination may read its D region right after CrossRankSyncV2Wait.
+    CATLASS_DEVICE
+    void PushDCrossServer(Params const &params)
+    {
+        if (!(crossCtx_.ready && params.EP > 8) || coreIdx >= params.EP) {
+            return;
+        }
+        const int32_t dst = static_cast<int32_t>(coreIdx);
+        if (!crossCtx_.CrossServer(dst)) {
+            return;
+        }
+        const int64_t rowBytes = static_cast<int64_t>(params.problemShape.k()) *
+                                 static_cast<int64_t>(sizeof(ElementD2));
+        GM_ADDR srcBase = crossCtx_.LocalOut() + peermemInfo.offsetD;
+        GM_ADDR dstBase = crossCtx_.In(dst) + peermemInfo.offsetD;
+        // Source row walks the packed staging mirror; the destination row is
+        // the same one the epilogue computed for dst's own D region.
+        int64_t stageRow = static_cast<int64_t>(ptrStageBase_[dst]);
+        for (int32_t g = 0; g < params.expertPerRank; ++g) {
+            const int32_t rows = static_cast<int32_t>(
+                tokenPerExpert(tokenPerExpertLayout(dst, params.rank, g)));
+            if (rows <= 0) {
+                continue;
+            }
+            const int64_t dstRowStart = static_cast<int64_t>(
+                preSumBeforeRank(dst * params.expertPerRank + g));
+            int64_t pushRows = static_cast<int64_t>(rows);
+            if (dstRowStart >= static_cast<int64_t>(params.maxOutputSize)) {
+                stageRow += rows;
+                continue;
+            }
+            if (dstRowStart + pushRows > static_cast<int64_t>(params.maxOutputSize)) {
+                pushRows = static_cast<int64_t>(params.maxOutputSize) - dstRowStart;
+            }
+            if (pushRows > 0) {
+                DffcA2::AivRdmaPostSend(srcBase + stageRow * rowBytes, dstBase + dstRowStart * rowBytes,
+                                        static_cast<uint64_t>(dst),
+                                        static_cast<uint64_t>(pushRows) * static_cast<uint64_t>(rowBytes),
+                                        crossCtx_.qp, ubRdmaLocal_, ubRdmaHead_);
+            }
+            stageRow += rows;
+        }
+    }
+
     CATLASS_DEVICE
     void DispatchAndCombine(Params const &params) {
         icache_preload(8);
@@ -808,19 +968,80 @@ private:
         ApplyXActiveMask(params);
 
         //---initRouting------
-        moe_init_routing_quant_v2<ElementD2>(reinterpret_cast<GM_ADDR> (params.ptrA), params.expertIdx, 
-        params.moeInitRoutingQuantV2Scale, params.moeInitRoutingQuantV2Offset, shmem() + peermemInfo.offsetA, 
-        workspaceInfo.expandedRowIdx, localTokenPerExpert, params.expertTokensBeforeCapacity, 
-        shmem() + peermemInfo.offsetPeerPerTokenScale, 
-        params.ptrWorkspace + expandedRowIdxOffset, 
+        const bool crossNode = crossCtx_.ready && params.EP > 8;
+        // Cross-node: outbound tokens are staged in the local Out window so
+        // they can be pushed with AI-RDMA (source must be LOCAL_OUTPUT).
+        GM_ADDR expandedXBase = crossNode ? (crossCtx_.LocalOut() + peermemInfo.offsetA)
+                                          : (shmem() + peermemInfo.offsetA);
+        GM_ADDR dynScaleBase = crossNode ? (crossCtx_.LocalOut() + peermemInfo.offsetPeerPerTokenScale)
+                                         : (shmem() + peermemInfo.offsetPeerPerTokenScale);
+        moe_init_routing_quant_v2<ElementD2>(reinterpret_cast<GM_ADDR> (params.ptrA), params.expertIdx,
+        params.moeInitRoutingQuantV2Scale, params.moeInitRoutingQuantV2Offset, expandedXBase,
+        workspaceInfo.expandedRowIdx, localTokenPerExpert, params.expertTokensBeforeCapacity,
+        dynScaleBase,
+        params.ptrWorkspace + expandedRowIdxOffset,
         &params.moeInitRoutingQuantV2TilingData, params.initRoutingQuantTilingKey);
 
         AscendC::SyncAll<true>();
+
+        if (crossNode) {
+            // Clear the per-cell dispatch flags in this rank's In window before
+            // anything can write them this call. The flags live in persistent
+            // window memory and the receive side polls for "non-zero", so a
+            // leftover 1/2 from a previous call could make a later call skip a
+            // cell that actually carries data. The sweep must happen before
+            // this rank's TPE row is sent: every sender's push pass waits for
+            // that row, so no flag write can race the sweep.
+            if (coreIdx == 0) {
+                const int64_t sweepOff = static_cast<int64_t>(shmem.SegmentSize()) - 3 * MB_SIZE;
+                const int32_t sweepInts = static_cast<int32_t>(params.EP) * params.expertPerRank * 16;
+                AscendC::LocalTensor<int32_t> zUb = resource.ubBuf.template GetBufferByByte<int32_t>(64 * 1024);
+                zUb.SetSize(static_cast<uint32_t>(sweepInts));
+                AscendC::Duplicate(zUb, 0, sweepInts);
+                AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
+                AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
+                AscendC::GlobalTensor<int32_t> zGm;
+                zGm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(crossCtx_.LocalIn() + sweepOff));
+                AscendC::DataCopy(zGm, zUb, static_cast<uint16_t>(sweepInts));
+                AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
+            }
+            AscendC::SyncAll<true>();
+        }
 
         CrossRankSyncAndlocalTokenPerExpertAllGatherAndGetSumPreRankV2(params, localTokenPerExpertOffset);
 
         if (coreIdx == 0) {
             GetCumsumForMMAIV(tokenPerExpert, cumsumMM, params.expertPerRank, params.rank, params.EP);
+            if (crossNode) {
+                // Per-destination staging base for the cross-server combine D
+                // mirror. Destination d owns L_d = sum_g TPE(d, me, g) rows and
+                // the mirrors are packed back to back, because the rows of the
+                // destinations' own D regions all start at offset 0.
+                AscendC::LocalTensor<int32_t> baseUb = resource.ubBuf.template GetBufferByByte<int32_t>(
+                    (params.EP * params.expertPerRank + 2048) * static_cast<int32_t>(sizeof(int32_t)));
+                baseUb.SetSize(static_cast<uint32_t>(params.EP));
+                int32_t acc = 0;
+                for (int32_t d = 0; d < static_cast<int32_t>(params.EP); ++d) {
+                    baseUb.SetValue(d, acc);
+                    for (int32_t g = 0; g < static_cast<int32_t>(params.expertPerRank); ++g) {
+                        acc += tokenPerExpert(tokenPerExpertLayout(d, params.rank, g));
+                    }
+                }
+                AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
+                AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
+                AscendC::GlobalTensor<int32_t> baseGm;
+                baseGm.SetGlobalBuffer(ptrStageBase_);
+                AscendC::DataCopyPad(
+                    baseGm, baseUb,
+                    AscendC::DataCopyParams{1, static_cast<uint16_t>(params.EP * sizeof(int32_t)), 0, 0});
+                AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
+                for (int32_t off = 0; off < static_cast<int32_t>(params.EP); off += 16) {
+                    AscendC::DataCacheCleanAndInvalid<int32_t, AscendC::CacheLine::SINGLE_CACHE_LINE,
+                                                      AscendC::DcciDst::CACHELINE_OUT>(baseGm[off]);
+                }
+            }
         }
         
         uint32_t curGroupOffset = 0;
@@ -841,6 +1062,140 @@ private:
         AscendC::CrossCoreSetFlag<0x2, PIPE_MTE3>(syncgmm1Idx / CROSS_CORE_FLAG_MAX_SET_COUNT);
         syncgmm1Idx++;
 
+        // ---- Dispatch push (cross-server group only) ----
+        // Each core owns one destination rank. For every expert group it pushes
+        // this rank's rows into that destination's In window at the
+        // destination-side rowStart (derived from the all-gathered cumsum) and
+        // then posts a 32B flag on the same QP. Self cells are copied locally.
+        int64_t dispatchFlagOff = 0;
+        int64_t dispatchStageOff = 0;
+        if (crossNode) {
+            const int64_t slab = static_cast<int64_t>(params.problemShape.k()) + UB_ALIGN;
+            dispatchFlagOff = static_cast<int64_t>(shmem.SegmentSize()) - 3 * MB_SIZE;
+            dispatchStageOff = dispatchFlagOff +
+                               static_cast<int64_t>(params.EP) * params.expertPerRank * 64;
+            // Cross-server V2 status slots (+64 state==1, +96 state==0).
+            shmem.setV2Stage(crossCtx_.LocalOut() + dispatchStageOff + 64);
+            if (coreIdx == 0) {
+                // Stage with an MTE3 DMA, not scalar stores: the AI-RDMA engine
+                // reads this region from HBM, and a scalar store only becomes
+                // visible after a cache flush whose granularity is one 64B line
+                // (the V2 slots sit on the second line, so they would stay in
+                // core 0's cache and the peer would receive zeros).
+                AscendC::LocalTensor<int32_t> stgUb = resource.ubBuf.template GetBufferByByte<int32_t>(
+                    (params.EP * params.expertPerRank + 2048) * static_cast<int32_t>(sizeof(int32_t)));
+                stgUb.SetSize(32);
+                for (int32_t i = 0; i < 8; ++i) {
+                    stgUb.SetValue(i, (i == 0) ? 1 : 0);              // data marker
+                    stgUb.SetValue(8 + i, (i == 0) ? 2 : 0);          // skip marker
+                    stgUb.SetValue(16 + i, (i == 0) ? 0x3F800000 : 0);// V2 state 1
+                    stgUb.SetValue(24 + i, 0);                        // V2 state 0
+                }
+                AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
+                AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
+                AscendC::GlobalTensor<int32_t> stgGm;
+                stgGm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(crossCtx_.LocalOut() + dispatchStageOff));
+                AscendC::DataCopyPad(stgGm, stgUb, AscendC::DataCopyParams{1, 128, 0, 0});
+                AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
+            }
+            AscendC::SyncAll<true>();
+            // Offset of this rank's first cell for dst==coreIdx inside its own
+            // outbound buffer: prefix over (dst' < dst, all groups) in row "me".
+            uint32_t srcRow = 0;
+            // Receiver-side offsets for the destination this core owns. The
+            // destination's dispatch loop places source-s rows at
+            //   Sum_{g'<g} Sum_i T[i][dst][g']  +  Sum_{s'<s} T[s'][dst][g]
+            // (its own group bases and source prefixes). The sender must use
+            // the SAME layout, derived from the all-gathered TPE column of dst.
+            const int32_t xsAlignedEpr = (params.expertPerRank + 7) / 8 * 8;
+            int64_t dstBase = 0;   // Sum_{g'<g} Sum_i T[i][dst][g']
+            AscendC::LocalTensor<int32_t> dstCumUb =
+                resource.ubBuf.template GetBufferByByte<int32_t>(64 * 1024);
+            dstCumUb.SetSize(static_cast<uint32_t>(params.EP * xsAlignedEpr));
+            if (coreIdx < params.EP) {
+                for (int32_t d = 0; d < static_cast<int32_t>(coreIdx); ++d) {
+                    for (int32_t gg = 0; gg < params.expertPerRank; ++gg) {
+                        srcRow += static_cast<uint32_t>(
+                            tokenPerExpert(tokenPerExpertLayout(params.rank, d, gg)));
+                    }
+                }
+                GetColumnCumsumForDst(params, dstCumUb, static_cast<int32_t>(coreIdx));
+            }
+            for (int32_t g = 0; g < params.expertPerRank; ++g) {
+                if (coreIdx < params.EP) {
+                    const int32_t dst = static_cast<int32_t>(coreIdx);
+                    // Rows this rank sends to dst's group g: T[me][dst][g].
+                    const uint32_t rowsAll =
+                        static_cast<uint32_t>(tokenPerExpert(tokenPerExpertLayout(params.rank, dst, g)));
+                    const int32_t srcPre = (params.rank == 0)
+                                               ? 0
+                                               : dstCumUb.GetValue((params.rank - 1) * xsAlignedEpr + g);
+                    const uint32_t dstRowStart = static_cast<uint32_t>(dstBase + static_cast<int64_t>(srcPre));
+                    uint32_t rows = rowsAll;
+                    bool postData = false;
+                    if (rows > 0 && dstRowStart < params.maxOutputSize) {
+                        if (dstRowStart + rows > params.maxOutputSize) {
+                            rows = params.maxOutputSize - dstRowStart;
+                        }
+                        postData = (rows > 0);
+                    }
+                    if (postData) {
+                        GM_ADDR srcPtr = crossCtx_.LocalOut() + peermemInfo.offsetA +
+                                         static_cast<int64_t>(srcRow) * slab;
+                        GM_ADDR dstPtr = crossCtx_.In(dst) + peermemInfo.offsetA +
+                                         static_cast<int64_t>(dstRowStart) * slab;
+                        const uint64_t bytes = static_cast<uint64_t>(rows) * static_cast<uint64_t>(slab);
+                        if (dst == params.rank || !crossCtx_.CrossServer(dst)) {
+                            // Self or same-server peer: IPC direct copy.
+                            AscendC::GlobalTensor<int8_t> dG;
+                            AscendC::GlobalTensor<int8_t> sG;
+                            GM_ADDR peerDst = (dst == params.rank)
+                                                  ? dstPtr
+                                                  : (shmem(peermemInfo.offsetA +
+                                                               static_cast<int64_t>(dstRowStart) * slab, dst));
+                            dG.SetGlobalBuffer(reinterpret_cast<__gm__ int8_t *>(peerDst));
+                            sG.SetGlobalBuffer(reinterpret_cast<__gm__ int8_t *>(srcPtr));
+                            CopyGMToGM<int8_t>(dG, sG, static_cast<int32_t>(bytes), params.ubMoveNum);
+                            if (dst != params.rank) {
+                                __gm__ int32_t *pf = reinterpret_cast<__gm__ int32_t *>(
+                                    shmem(dispatchFlagOff +
+                                              static_cast<int64_t>(params.rank * params.expertPerRank + g) * 64,
+                                          dst));
+                                gm_dcci(reinterpret_cast<__gm__ uint8_t *>(pf));
+                                *pf = 1;
+                                gm_dcci(reinterpret_cast<__gm__ uint8_t *>(pf));
+                            }
+                        } else {
+                            DffcA2::AivRdmaPostSend(srcPtr, dstPtr, static_cast<uint64_t>(dst), bytes,
+                                                    crossCtx_.qp, ubRdmaLocal_, ubRdmaHead_);
+                        }
+                    }
+                    // Every cell posts a flag: 1 = data pushed, 2 = skipped.
+                    if (dst != params.rank) {
+                        const int64_t markerOff = dispatchStageOff + (postData ? 0 : 32);
+                        const int64_t slotOff = dispatchFlagOff +
+                            static_cast<int64_t>(params.rank * params.expertPerRank + g) * 64;
+                        if (crossCtx_.CrossServer(dst)) {
+                            DffcA2::AivRdmaPostSend(crossCtx_.LocalOut() + markerOff,
+                                                    crossCtx_.In(dst) + slotOff, static_cast<uint64_t>(dst), 32,
+                                                    crossCtx_.qp, ubRdmaLocal_, ubRdmaHead_);
+                        } else {
+                            __gm__ int32_t *pf2 = reinterpret_cast<__gm__ int32_t *>(shmem(slotOff, dst));
+                            gm_dcci(reinterpret_cast<__gm__ uint8_t *>(pf2));
+                            *pf2 = postData ? 1 : 2;
+                            gm_dcci(reinterpret_cast<__gm__ uint8_t *>(pf2));
+                        }
+                    }
+                    // Advance along dst's group bases (its own totals) and this
+                    // rank's sorted outbound layout.
+                    dstBase += static_cast<int64_t>(dstCumUb.GetValue((params.EP - 1) * xsAlignedEpr + g));
+                    srcRow += rowsAll;
+                }
+            }
+            AscendC::SyncAll<true>();
+        }
+
         uint32_t prevGroupSum1 = 0, dequantSum1 = 0, dequantSum2 = 0;
         uint32_t dequantSum = 0;
 
@@ -858,16 +1213,60 @@ private:
                     if (rowStart + rows > params.maxOutputSize) {
                         rows = params.maxOutputSize - rowStart;
                     }
-                    uint32_t rowSrc = prevSum;
-                    prevSum += rows;
-                    GM_ADDR otherRankPtr = shmem(0, dstEpIdx);
-                    AscendC::GlobalTensor<ElementA> gmRemoteA;
-                    gmRemoteA.SetGlobalBuffer(reinterpret_cast<__gm__ ElementA*>(otherRankPtr + peermemInfo.offsetA));
                     MatrixCoord offsetA{rowStart, 0};
                     int64_t gmOffsetA = params.layoutA.GetOffset(offsetA);
-                    int64_t gmOffsetPeer = rowSrc * (params.problemShape.k() + UB_ALIGN);
                     int32_t ubMoveNum = 2;
-                    CopyGMToGMPerToken(gmA[gmOffsetA], gmPerTokenScale1[rowStart], gmRemoteA[gmOffsetPeer],  rows, params.problemShape.k(), ubMoveNum, pingpongIdx);
+                    if (crossNode) {
+                        if (rows == 0 && dstEpIdx == params.rank) {
+                            continue;
+                        }
+                        GM_ADDR srcBase;
+                        if (dstEpIdx == params.rank) {
+                            // Self cell was copied Out -> In by the push pass.
+                            srcBase = crossCtx_.LocalIn() + peermemInfo.offsetA;
+                        } else {
+                            AscendC::LocalTensor<int32_t> flagUb =
+                                resource.ubBuf.template GetBufferByByte<int32_t>(ArchTag::UB_SIZE - 4096 + 64);
+                            flagUb.SetSize(8);
+                            const int64_t slot = static_cast<int64_t>(dstEpIdx * params.expertPerRank + groupIdx) * 64;
+                            GM_ADDR flagAddr = crossCtx_.LocalIn() + dispatchFlagOff + slot;
+                            const int32_t fv = WaitFlagValue(flagAddr, flagUb, 1ULL * 1000ULL * 1000ULL * 50ULL);
+                            // Reset before acting, including the skip path:
+                            // the flag lives in persistent window memory and
+                            // the next call polls for "non-zero", so a leftover
+                            // 2 could make a later call skip a cell that
+                            // actually carries data.
+                            {
+                                __gm__ int32_t *fp = reinterpret_cast<__gm__ int32_t *>(flagAddr);
+                                gm_dcci(reinterpret_cast<__gm__ uint8_t *>(fp));
+                                *fp = 0;
+                                gm_dcci(reinterpret_cast<__gm__ uint8_t *>(fp));
+                            }
+                            if (fv == 2) {
+                                continue; // sender skipped this cell
+                            }
+                            if (fv != 1) {
+                                // The sender's flag never landed. Converting
+                                // zeros here would silently corrupt every
+                                // output row of this cell: fail loudly.
+                                AscendC::Trap();
+                            }
+                            srcBase = crossCtx_.LocalIn() + peermemInfo.offsetA;
+                        }
+                        AscendC::GlobalTensor<ElementA> gmSrcA;
+                        gmSrcA.SetGlobalBuffer(reinterpret_cast<__gm__ ElementA *>(srcBase));
+                        int64_t srcOffset = static_cast<int64_t>(rowStart) * (params.problemShape.k() + UB_ALIGN);
+                        CopyGMToGMPerToken(gmA[gmOffsetA], gmPerTokenScale1[rowStart], gmSrcA[srcOffset],
+                                           rows, params.problemShape.k(), ubMoveNum, pingpongIdx);
+                    } else {
+                        uint32_t rowSrc = prevSum;
+                        prevSum += rows;
+                        GM_ADDR otherRankPtr = shmem(0, dstEpIdx);
+                        AscendC::GlobalTensor<ElementA> gmRemoteA;
+                        gmRemoteA.SetGlobalBuffer(reinterpret_cast<__gm__ ElementA*>(otherRankPtr + peermemInfo.offsetA));
+                        int64_t gmOffsetPeer = rowSrc * (params.problemShape.k() + UB_ALIGN);
+                        CopyGMToGMPerToken(gmA[gmOffsetA], gmPerTokenScale1[rowStart], gmRemoteA[gmOffsetPeer],  rows, params.problemShape.k(), ubMoveNum, pingpongIdx);
+                    }
                 }
 
             }
@@ -919,7 +1318,8 @@ private:
             static_cast<int32_t>(L1TileShape::N),
             shmem,
             static_cast<int32_t>(peermemInfo.offsetD),
-            tokenPerExpertLayout
+            tokenPerExpertLayout,
+            crossNode ? ptrStageBase_ : nullptr
         };
         
         uint32_t n = params.problemShape.n();
@@ -976,15 +1376,63 @@ private:
         
         
         AscendC::SyncAll<true>();
-        ResetTokenPerExpert(params.EP * paddedExpertNumAligned);
 
-        shmem.CrossRankSync();
+        if (crossNode) {
+            // Push the staged cross-server D rows *before* clearing the TPE
+            // matrix: PushDCrossServer derives its destination row offsets from
+            // preSumBeforeRank and its source row walk from tokenPerExpert.
+            PushDCrossServer(params);
+            AscendC::SyncAll<true>();
+            ResetTokenPerExpert(params.EP * paddedExpertNumAligned);
+            shmem.InitStatusTargetSum();
+            if (get_subblockid() == 0) {
+                AscendC::LocalTensor<int32_t> ctrBuffer = resource.ubBuf.template GetBufferByByte<int32_t>(0);
+                shmem.CrossRankSyncV2Set(ctrBuffer);
+            } else {
+                uint32_t uboffset = 0;
+                uint32_t aicCoreNum = coreNum / 2;
+                uint32_t aicCoreIdx = get_block_idx();
+                uint32_t sendRankNum_ = params.EP / aicCoreNum;
+                uint32_t remainderRankNum = params.EP % aicCoreNum;
+                if (aicCoreIdx < remainderRankNum) {
+                    sendRankNum_++;
+                }
+                AscendC::LocalTensor<float> statusTensor = resource.ubBuf.template GetBufferByByte<float>(uboffset);
+                uboffset += sendRankNum_ * UB_ALIGN;
+                AscendC::LocalTensor<float> gatherMaskOutTensor =
+                    resource.ubBuf.template GetBufferByByte<float>(uboffset);
+                uboffset += AlignUp(params.EP * sizeof(float), 32);
+                AscendC::LocalTensor<uint32_t> gatherTmpTensor =
+                    resource.ubBuf.template GetBufferByByte<uint32_t>(uboffset);
+                uboffset += AlignUp(sizeof(uint32_t), 32);
+                AscendC::LocalTensor<float> statusSumOutTensor =
+                    resource.ubBuf.template GetBufferByByte<float>(uboffset);
+                uboffset += AlignUp(sizeof(float), 32);
+                shmem.CrossRankSyncV2Wait(statusTensor, gatherMaskOutTensor, gatherTmpTensor, statusSumOutTensor);
+                MoeTokenUnpermuteTilingData tilingData;
+                MoeTokenUnpermuteTiling(params.problemShape.m() * params.topK, n2, params.topK, tilingData,
+                                        coreNum / 2);
+                KernelMoeTokenUnpermute<ElementD2, int32_t, float, true> kernelMoeTokenUnpermuteOp;
+                // Only the subblock-1 cores reach this point. Their AIV indices
+                // are [aicCoreNum, 2 * aicCoreNum), so shift them back to the
+                // [0, aicCoreNum) range the tiling above was built for; without
+                // the shift they would unpermute tokens past the end of the
+                // output and write out of bounds.
+                kernelMoeTokenUnpermuteOp.Init(shmem() + peermemInfo.offsetD, workspaceInfo.expandedRowIdx,
+                                               params.probs, reinterpret_cast<GM_ADDR>(params.ptrOutput),
+                                               &tilingData, static_cast<int32_t>(aicCoreNum));
+                kernelMoeTokenUnpermuteOp.Process();
+            }
+        } else {
+            ResetTokenPerExpert(params.EP * paddedExpertNumAligned);
+            shmem.CrossRankSync();
 
-        MoeTokenUnpermuteTilingData tilingData;
-        MoeTokenUnpermuteTiling(params.problemShape.m() * params.topK, n2, params.topK, tilingData, coreNum);
-        KernelMoeTokenUnpermute<ElementD2, int32_t, float, true> kernelMoeTokenUnpermuteOp;
-        kernelMoeTokenUnpermuteOp.Init(shmem() + peermemInfo.offsetD, workspaceInfo.expandedRowIdx, params.probs, reinterpret_cast<GM_ADDR>(params.ptrOutput), &tilingData);
-        kernelMoeTokenUnpermuteOp.Process();
+            MoeTokenUnpermuteTilingData tilingData;
+            MoeTokenUnpermuteTiling(params.problemShape.m() * params.topK, n2, params.topK, tilingData, coreNum);
+            KernelMoeTokenUnpermute<ElementD2, int32_t, float, true> kernelMoeTokenUnpermuteOp;
+            kernelMoeTokenUnpermuteOp.Init(shmem() + peermemInfo.offsetD, workspaceInfo.expandedRowIdx, params.probs, reinterpret_cast<GM_ADDR>(params.ptrOutput), &tilingData);
+            kernelMoeTokenUnpermuteOp.Process();
+        }
     }
 
     CATLASS_DEVICE
@@ -1001,7 +1449,19 @@ private:
             uint32_t groupIdx = t_groupIdx;
 
             for(int32_t dstEpIdx = coreIdx; dstEpIdx < params.EP; dstEpIdx += coreNum) {
-                __gm__ void* dstPeermemPtr = shmem(peermemInfo.offsetD, dstEpIdx);
+                // Cross-server destinations are staged in the local Out window;
+                // shift their rows by (stageBase[d] - sectionStart[d]) so the
+                // per-destination mirrors, whose own row offsets all start at
+                // 0, stay disjoint. The D push pass undoes the shift on the wire.
+                int64_t stageShiftBytes = 0;
+                if (ptrStageBase_ != nullptr && shmem.IsCrossServer(dstEpIdx)) {
+                    const int64_t stageBase = static_cast<int64_t>(ptrStageBase_[dstEpIdx]);
+                    const int64_t dstSectionStart =
+                        static_cast<int64_t>(preSumBeforeRank(dstEpIdx * params.expertPerRank));
+                    stageShiftBytes = (stageBase - dstSectionStart) * static_cast<int64_t>(n2) *
+                                      static_cast<int64_t>(sizeof(ElementD2));
+                }
+                __gm__ void* dstPeermemPtr = shmem.outAt(peermemInfo.offsetD + stageShiftBytes, dstEpIdx);
                 AscendC::GlobalTensor<ElementD2> gmRemotePeer;
                 gmRemotePeer.SetGlobalBuffer(reinterpret_cast<__gm__ ElementD2*>(dstPeermemPtr));
                 uint32_t srcRowOffset = (dstEpIdx == 0 ? 0 : cumsumMM((dstEpIdx - 1) * params.expertPerRank + groupIdx)) + prevGroupSum2;
@@ -1161,11 +1621,11 @@ private:
         PeermemInfo(){}
 
         CATLASS_DEVICE
-        PeermemInfo(const Params & params, const HcclShmem & shmem) {
+        PeermemInfo(const Params & params, int64_t segmentSize) {
             offsetA = 0;    // Occupies one third of BUFFSIZE
-            offsetPeerPerTokenScale = offsetA + AlignUp(shmem.SegmentSize() / 3, 512); // Occupies 1 MB
+            offsetPeerPerTokenScale = offsetA + AlignUp(segmentSize / 3, 512); // Occupies 1 MB
             offsetD = offsetPeerPerTokenScale + MB_SIZE;    // Occupies the remaining space
-            offsetPeerTokenPerExpert = shmem.SegmentSize() - 2 * MB_SIZE;     // Occupies the final 2 MB
+            offsetPeerTokenPerExpert = segmentSize - 2 * MB_SIZE;     // Occupies the final 2 MB
         }
     };
 
@@ -1195,6 +1655,12 @@ private:
     HcclShmem shmem;
     int32_t paddedExpertNumAligned;
     bool isCombineV1;
+
+    // A2 cross-server transport (KFC context + AI-RDMA QPs).
+    DffcA2::CrossServerCtx crossCtx_;
+    AscendC::LocalTensor<uint64_t> ubRdmaLocal_;
+    AscendC::LocalTensor<uint32_t> ubRdmaHead_;
+    __gm__ int32_t *ptrStageBase_{nullptr};
 };
 
 } // namespace Catlass::Gemm::Kernel

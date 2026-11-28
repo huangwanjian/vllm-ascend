@@ -4,6 +4,7 @@
 
 #include "kernel_operator.h"
 #include "const_args.hpp"
+#include "a2_cross_server.hpp"
 
 #ifdef HCCL_COMM
 #include "moe_distribute_base.h"
@@ -61,6 +62,31 @@ FORCE_INLINE_AICORE int32_t gm_signal_wait_until_eq_for_barrier(__gm__ int32_t *
         }
     } while (true);
     return -1;
+}
+
+FORCE_INLINE_AICORE bool gm_signal_wait_until_ne_try(__gm__ int32_t *sig_addr, int32_t cmp_val,
+                                                     uint64_t timeoutCycles) {
+    constexpr uint32_t kCheckMask = 1024U - 1U;
+    const int64_t waitStart = AscendC::GetSystemCycle();
+    uint32_t poll = 0;
+    do {
+        AscendC::LocalTensor<int32_t> ub;
+        ub.address_.logicPos = static_cast<uint8_t>(AscendC::TPosition::VECIN);
+        ub.address_.bufferAddr = 0;
+        AscendC::GlobalTensor<int32_t> sig;
+        sig.SetGlobalBuffer(sig_addr);
+        AscendC::DataCopy(ub, sig, 8);
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
+        if (ub(0) != cmp_val) {
+            return true;
+        }
+        if (((++poll & kCheckMask) == 0U) &&
+            static_cast<uint64_t>(AscendC::GetSystemCycle() - waitStart) >= timeoutCycles) {
+            return false;
+        }
+    } while (true);
+    return false;
 }
 
 FORCE_INLINE_AICORE void gm_signal_wait_until_ne(__gm__ int32_t *sig_addr, int32_t cmp_val) {
@@ -141,6 +167,9 @@ public:
     FORCE_INLINE_AICORE
     GM_ADDR operator() (int32_t index) const {  // With index parameter: return pointer to the base address of remote peermem
         #ifdef HCCL_COMM
+            if (xs_ != nullptr && xs_->ready) {
+                return xs_->In(index);
+            }
             if (useKfc_) {
                 return reinterpret_cast<GM_ADDR>(kfcCtx_[2 + index]);
             }
@@ -152,13 +181,16 @@ public:
     }
 
     FORCE_INLINE_AICORE
-    GM_ADDR operator () (int64_t offset, int32_t rankId) const  {  
+    GM_ADDR operator () (int64_t offset, int32_t rankId) const  {
         #ifdef HCCL_COMM
             if (offset < 0 || offset >= m_segmentSize) {
                 return nullptr;
             }
             if (rankId < 0 || rankId >= m_rankSize) {
                 return nullptr;
+            }
+            if (xs_ != nullptr && xs_->ready) {
+                return xs_->In(rankId) + offset;
             }
             if (useKfc_) {
                 return reinterpret_cast<GM_ADDR>(kfcCtx_[2 + rankId]) + offset;
@@ -172,9 +204,57 @@ public:
 
 
 
+    // True when rankId lives on another server and can only be reached with
+    // AI-RDMA (no IPC mapping, no remote read).
+    FORCE_INLINE_AICORE
+    bool IsCrossServer(int32_t rankId) const {
+        return xs_ != nullptr && xs_->ready && xs_->CrossServer(rankId);
+    }
+
+    // Destination of a combine (D) write. Self and same-server peers keep the
+    // original IPC peer-window write. Cross-server peers cannot be written by
+    // MTE, so those rows are staged in this rank's Out window (the AI-RDMA
+    // source key LOCAL_OUTPUT only covers windowsOut) and forwarded to the
+    // peer In window by the D push pass that runs after the epilogue.
+    FORCE_INLINE_AICORE
+    GM_ADDR outAt(int64_t offset, int32_t rankId) const {
+        if (xs_ != nullptr && xs_->ready) {
+            if (xs_->CrossServer(rankId)) {
+                return xs_->LocalOut() + offset;
+            }
+            return xs_->In(rankId) + offset;
+        }
+        return (*this)(offset, rankId);
+    }
+
     FORCE_INLINE_AICORE
     size_t SegmentSize() const {
         return m_segmentSize;
+    }
+
+    FORCE_INLINE_AICORE
+    void setSegmentSize(size_t size) {
+        m_segmentSize = size;
+    }
+
+    // A2 cross-server transport (KFC + AI-RDMA). When set, rank-to-rank state
+    // posted by CrossRankSyncV2Set goes over RoCE for remote servers instead of
+    // a direct (invalid) write to the peer window.
+    FORCE_INLINE_AICORE
+    void setCrossServer(DffcA2::CrossServerCtx *ctx, AscendC::LocalTensor<uint64_t> ubLocal,
+                        AscendC::LocalTensor<uint32_t> ubHead) {
+        xs_ = ctx;
+        ubRdmaLocal_ = ubLocal;
+        ubRdmaHead_ = ubHead;
+    }
+
+    // Cross-server V2 status staging: a 64B GM slot pair in the Out window
+    // holding 32B blocks whose word0 is float 1.0 (state == 1) and 0.0
+    // (state == 0). Posting from constant slots keeps the per-call work to a
+    // single AI-RDMA write; only word0 of each block is consumed by the peer.
+    FORCE_INLINE_AICORE
+    void setV2Stage(GM_ADDR slot1) {
+        xsV2Slot1_ = slot1;
     }
 
     FORCE_INLINE_AICORE
@@ -258,6 +338,19 @@ public:
         AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
         AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
         for (uint32_t dstEpIdx = vec_id; dstEpIdx < m_rankSize; dstEpIdx += vec_size) {
+            if (xs_ != nullptr && xs_->ready &&
+                xs_->CrossServer(static_cast<int32_t>(dstEpIdx))) {
+                // Cross-server: the peer In window is RoCE-only. Post the
+                // 32B state from a constant staging slot; the D push pass ran
+                // before this (SyncAll) and used the same QP, so the data
+                // lands before the state and the receiver may read D as soon
+                // as it sees every rank's state.
+                DffcA2::AivRdmaPostSend(xsV2Slot1_ + ((epStateValue_ == 0) ? 32 : 0),
+                                        xs_->In(static_cast<int32_t>(dstEpIdx)) + flag_offset,
+                                        static_cast<uint64_t>(dstEpIdx), 32ULL, xs_->qp, ubRdmaLocal_,
+                                        ubRdmaHead_);
+                continue;
+            }
             AscendC::GlobalTensor<int32_t> gmDstStates;
             gmDstStates.SetGlobalBuffer((__gm__ int32_t*)((*this)(flag_offset, dstEpIdx)));
             DataCopy(gmDstStates, ctrBuffer, 8);
@@ -345,9 +438,14 @@ private:
     size_t m_segmentSize;
     float sumTarget_{0.0};
     int32_t epStateValue_;
+    // Optional A2 cross-server transport (KFC context + AI-RDMA QPs).
+    DffcA2::CrossServerCtx *xs_{nullptr};
+    AscendC::LocalTensor<uint64_t> ubRdmaLocal_;
+    AscendC::LocalTensor<uint32_t> ubRdmaHead_;
+    // Cross-server V2 status staging slot (word0 float 1.0); +32B holds the
+    // state == 0 variant.
+    GM_ADDR xsV2Slot1_{nullptr};
 };
-
-
 
 
 #endif

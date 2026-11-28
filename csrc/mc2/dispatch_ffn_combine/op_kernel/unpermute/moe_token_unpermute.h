@@ -33,8 +33,12 @@ public:
     {
     }
 
+    // blockIdxOffset: subtracted from this core's AIV index before it is
+    // matched against the tiling. The tiling must be built for the cores that
+    // actually run (blockNum - blockIdxOffset of them).
     __aicore__ inline void Init(GM_ADDR permuted_tokens, GM_ADDR sorted_indices, GM_ADDR probs,
-                                GM_ADDR unpermuted_tokens, const MoeTokenUnpermuteTilingData *__restrict tiling_data);
+                                GM_ADDR unpermuted_tokens, const MoeTokenUnpermuteTilingData *__restrict tiling_data,
+                                int32_t blockIdxOffset = 0);
     __aicore__ inline void Process();
 
 protected:
@@ -83,10 +87,12 @@ template <typename T1, typename T2, typename T3, bool PROBS>
 __aicore__ inline void
 KernelMoeTokenUnpermute<T1, T2, T3, PROBS>::Init(GM_ADDR permuted_tokens, GM_ADDR sorted_indices, GM_ADDR probs,
                                                  GM_ADDR unpermuted_tokens,
-                                                 const MoeTokenUnpermuteTilingData *__restrict tiling_data)
+                                                 const MoeTokenUnpermuteTilingData *__restrict tiling_data,
+                                                 int32_t blockIdxOffset)
 {
-    this->blockIdx = get_block_idx() + get_subblockid() * get_block_num();
-    this->blockNum = get_block_num() * get_subblockdim();
+    this->blockIdx = static_cast<int32_t>(
+        get_block_idx() + get_subblockid() * get_block_num() - static_cast<int64_t>(blockIdxOffset));
+    this->blockNum = static_cast<int32_t>(get_block_num() * get_subblockdim() - blockIdxOffset);
     if (blockIdx >= blockNum) {
         return;
     }
