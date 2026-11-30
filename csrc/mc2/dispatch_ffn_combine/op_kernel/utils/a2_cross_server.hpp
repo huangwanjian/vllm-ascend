@@ -35,6 +35,17 @@ namespace DffcA2 {
 constexpr int32_t kServerRankSize = 8;      // A2: 8 die per server
 constexpr uint32_t kMaxRankNum = 1024;      // Mc2MoeContext::epHcclBuffer_ size
 
+// Bound on waiting for a PEER rank's progress (its TPE row, a dispatch flag), in
+// system cycles (50 MHz). The ranks of the EP group do not enter
+// dispatch_ffn_combine in lockstep: on the first real request every DP rank
+// JIT-compiles its own Triton kernels, and an idle DP rank (dummy batch) reaches
+// the op tens of seconds before the busy one (observed ~50 s on A2). A 1-5 s
+// bound therefore either crashes the engine or, when the timeout is ignored,
+// silently drops the late rank's contribution. Waiting is the correct behaviour;
+// the bound only turns a peer that never arrives into a loud failure, so keep it
+// below HCCL_EXEC_TIMEOUT (204 s in the deployments that use this op).
+constexpr uint64_t kDffcPeerWaitCycles = 150ULL * 1000ULL * 1000ULL * 50ULL;
+
 // Mirror of Mc2Aclnn::Mc2MoeContext (mc2_moe_context.h). Defined locally so
 // the op does not depend on the CANN private include path.
 struct Mc2MoeContextLayout {
@@ -193,7 +204,7 @@ FORCE_INLINE_AICORE void AivRdmaPostSend(GM_ADDR srcDmaAddr, GM_ADDR destDmaAddr
 // MegaMoe cross-server fix). The 32B DMA keeps the line out of this core's
 // D-Cache entirely.
 FORCE_INLINE_AICORE void WaitFlagMte2(GM_ADDR flagAddr, int32_t expect, AscendC::LocalTensor<int32_t> &flagUb,
-                                      uint64_t timeoutCycles = 5ULL * 1000ULL * 1000ULL * 50ULL)
+                                      uint64_t timeoutCycles = kDffcPeerWaitCycles)
 {
     AscendC::GlobalTensor<int32_t> flagGm;
     flagGm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(flagAddr));

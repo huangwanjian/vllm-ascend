@@ -583,6 +583,13 @@ private:
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
 
         AscendC::DataCopyPad(result, tmpBuffer1, {U16(EP), U16((expertPerRank) * sizeof(int32_t)), 0, 0});
+        // Wait for the DMA to land. The caller releases the other AIV cores
+        // with a SyncAll right after this returns and they signal the AIC,
+        // which reads the cumsum with scalar loads: without this wait the
+        // signal can overtake the DMA and the AIC computes on an uninitialized
+        // row count.
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
     }
 
     // Cross-node dispatch push: receiver-side row offsets for a destination.
@@ -903,14 +910,12 @@ private:
                 AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
                 AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
                 AscendC::PipeBarrier<PIPE_ALL>();
-                if (!DffcA2::AivRdmaPostSendTry(
-                        reinterpret_cast<GM_ADDR>(crossCtx_.LocalOut() + localTokenPerExpertOffset),
-                        reinterpret_cast<GM_ADDR>(crossCtx_.In(dstEpIdx) + localTokenPerExpertOffset),
-                        static_cast<uint64_t>(dstEpIdx),
-                        static_cast<uint64_t>(numPerCore) * sizeof(int32_t), crossCtx_.qp, ubRdmaLocal_,
-                        ubRdmaHead_)) {
-                    ++xsTpeFails_;
-                }
+                DffcA2::AivRdmaPostSend(
+                    reinterpret_cast<GM_ADDR>(crossCtx_.LocalOut() + localTokenPerExpertOffset),
+                    reinterpret_cast<GM_ADDR>(crossCtx_.In(dstEpIdx) + localTokenPerExpertOffset),
+                    static_cast<uint64_t>(dstEpIdx),
+                    static_cast<uint64_t>(numPerCore) * sizeof(int32_t), crossCtx_.qp, ubRdmaLocal_,
+                    ubRdmaHead_);
                 AscendC::PipeBarrier<PIPE_ALL>();
             }
             AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
@@ -924,8 +929,13 @@ private:
                     __gm__ int32_t *sync_check =
                         reinterpret_cast<__gm__ int32_t *>(shmem() + peermemInfo.offsetPeerTokenPerExpert) +
                         tokenPerExpertLayout(dstEpIdx, 0, checkIdx);
-                    if (!gm_signal_wait_until_ne_try(sync_check, 0, 3ULL * 1000ULL * 1000ULL * 50ULL)) {
-                        ++xsTpePollFails_;
+                    // Every rank publishes its TPE row with the 0x800000 marker, so "non-zero"
+                    // means "row landed". Ranks do not enter this op in lockstep (see
+                    // DffcA2::kDffcPeerWaitCycles): wait for the late ones. Only a peer that never
+                    // arrives is an error - going on without its row would turn the zeros into
+                    // large negative counts.
+                    if (!gm_signal_wait_until_ne_try(sync_check, 0, DffcA2::kDffcPeerWaitCycles)) {
+                        AscendC::Trap();
                     }
                 }
                 AscendC::DataCopy(tmpBuffer, tokenPerExpert[tokenPerExpertLayout(dstEpIdx, 0, 0)], numPerCore);
@@ -1434,34 +1444,9 @@ private:
                                     gm_dcci(reinterpret_cast<__gm__ uint8_t *>(pf));
                                 }
                             } else {
-                                __gm__ int32_t *dbg = reinterpret_cast<__gm__ int32_t *>(params.ptrOutput);
-                                if (g == 0) {
-                                    dbg[160 + coreIdx * 4 + 0] = static_cast<int32_t>(srcRow);
-                                    dbg[160 + coreIdx * 4 + 1] = static_cast<int32_t>(dstRowStart);
-                                    dbg[160 + coreIdx * 4 + 2] = static_cast<int32_t>(bytes);
-                                    AscendC::GlobalTensor<int32_t> dg0;
-                                    dg0.SetGlobalBuffer(dbg + 160 + coreIdx * 4);
-                                    AscendC::DataCacheCleanAndInvalid<int32_t, AscendC::CacheLine::SINGLE_CACHE_LINE,
-                                                                      AscendC::DcciDst::CACHELINE_OUT>(dg0);
-                                }
-                                const bool postOk = DffcA2::AivRdmaPostSendTry(srcPtr, dstPtr,
-                                                                              static_cast<uint64_t>(dst), bytes,
-                                                                              crossCtx_.qp, ubRdmaLocal_, ubRdmaHead_);
-                                if (g == 0) {
-                                    dbg[160 + coreIdx * 4 + 3] = postOk ? 1 : 2;
-                                    AscendC::GlobalTensor<int32_t> dg1;
-                                    dg1.SetGlobalBuffer(dbg + 160 + coreIdx * 4);
-                                    AscendC::DataCacheCleanAndInvalid<int32_t, AscendC::CacheLine::SINGLE_CACHE_LINE,
-                                                                      AscendC::DcciDst::CACHELINE_OUT>(dg1);
-                                }
-                                if (!postOk) {
-                                    ++xsPushFails;
-                                    if (xsPushFirst == 0) {
-                                        xsPushFirst = dst * params.expertPerRank + g + 1;
-                                        xsPushSrcRow = static_cast<int32_t>(srcRow);
-                                        xsPushDstRow = static_cast<int32_t>(dstRowStart);
-                                    }
-                                }
+                                DffcA2::AivRdmaPostSend(srcPtr, dstPtr,
+                                                        static_cast<uint64_t>(dst), bytes,
+                                                        crossCtx_.qp, ubRdmaLocal_, ubRdmaHead_);
                             }
                         }
                         // Every cell posts a flag: 1 = data pushed, 2 = skipped.
@@ -1470,13 +1455,11 @@ private:
                                 const int64_t slotOff = dispatchFlagOff +
                                     static_cast<int64_t>(params.rank * params.expertPerRank + g) * 64;
                                 if (crossCtx_.CrossServer(dst)) {
-                                    if (!DffcA2::AivRdmaPostSendTry(
-                                            crossCtx_.LocalOut() + markerOff,
-                                            crossCtx_.In(dst) + slotOff,
-                                            static_cast<uint64_t>(dst), 32, crossCtx_.qp, ubRdmaLocal_,
-                                            ubRdmaHead_)) {
-                                        ++xsFlagFails;
-                                    }
+                                    DffcA2::AivRdmaPostSend(
+                                        crossCtx_.LocalOut() + markerOff,
+                                        crossCtx_.In(dst) + slotOff,
+                                        static_cast<uint64_t>(dst), 32, crossCtx_.qp, ubRdmaLocal_,
+                                        ubRdmaHead_);
                                 } else {
                                     __gm__ int32_t *pf2 = reinterpret_cast<__gm__ int32_t *>(
                                         shmem(slotOff, dst));
@@ -1492,17 +1475,6 @@ private:
                         (params.EP - 1) * xsAlignedEpr + g));
                     srcRow += rowsAll;
                 }
-            }
-            AscendC::SyncAll<true>();
-            if (coreIdx == 0) {
-                __gm__ int32_t *p0 = reinterpret_cast<__gm__ int32_t *>(params.ptrExpertTokenNums);
-                for (int32_t i = 2; i < 8; ++i) {
-                    p0[i] = 0;
-                }
-                AscendC::GlobalTensor<int32_t> zGm;
-                zGm.SetGlobalBuffer(p0);
-                AscendC::DataCacheCleanAndInvalid<int32_t, AscendC::CacheLine::SINGLE_CACHE_LINE,
-                                                  AscendC::DcciDst::CACHELINE_OUT>(zGm);
             }
             AscendC::SyncAll<true>();
         }
@@ -1560,7 +1532,7 @@ private:
                             flagUb.SetSize(8);
                             const int64_t slot = static_cast<int64_t>(dstEpIdx * params.expertPerRank + groupIdx) * 64;
                             GM_ADDR flagAddr = crossCtx_.LocalIn() + dispatchFlagOff + slot;
-                            const int32_t fv = WaitFlagValue(flagAddr, flagUb, 1ULL * 1000ULL * 1000ULL * 50ULL);
+                            const int32_t fv = WaitFlagValue(flagAddr, flagUb, DffcA2::kDffcPeerWaitCycles);
                             // Reset before acting, including the skip path:
                             // the flag lives in persistent window memory and
                             // the next call polls for "non-zero", so a leftover
@@ -1576,7 +1548,7 @@ private:
                                 continue; // sender skipped this cell
                             }
                             if (fv != 1) {
-                                // 1s-class timeout: the sender's flag never
+                                // Timed out (see DffcA2::kDffcPeerWaitCycles): the sender's flag never
                                 // landed. Converting zeros would silently
                                 // corrupt every output row of this cell —
                                 // fail loudly instead.

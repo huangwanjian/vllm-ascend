@@ -90,9 +90,7 @@ FORCE_INLINE_AICORE bool gm_signal_wait_until_ne_try(__gm__ int32_t *sig_addr, i
 }
 
 FORCE_INLINE_AICORE void gm_signal_wait_until_ne(__gm__ int32_t *sig_addr, int32_t cmp_val) {
-    // Bounded wait: a cross-server producer that never lands must surface as a
-    // Trap (~5s) instead of an unbounded spin (234s watchdog / silent hang).
-    constexpr uint64_t kTimeoutCycles = 5ULL * 1000ULL * 1000ULL * 50ULL;
+    constexpr uint64_t kTimeoutCycles = DffcA2::kDffcPeerWaitCycles;
     constexpr uint32_t kCheckMask = 1024U - 1U;
     const int64_t waitStart = AscendC::GetSystemCycle();
     uint32_t poll = 0;
