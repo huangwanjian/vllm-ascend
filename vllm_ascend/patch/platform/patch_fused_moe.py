@@ -174,7 +174,11 @@ def _ascend_FusedMoE(
     # constructed. Propagate Ascend EPLB capacity into the upstream factory so
     # redundant expert slots are present when weights are created and loaded.
     eplb_config = get_ascend_config().eplb_config
-    if eplb_config.dynamic_eplb or eplb_config.expert_map_path is not None:
+    # `expert_map_path` is a static, load-time expert placement for Model Runner V2
+    # (vllm_ascend/distributed/eplb/static_placement.py). It only reorders slots: no
+    # redundant expert capacity, no EPLB state, no runtime weight movement, so it must not
+    # turn the upstream EPLB runtime on.
+    if eplb_config.dynamic_eplb or eplb_config.expert_map_record_path is not None:
         configured_redundancy = eplb_config.num_redundant_experts
         upstream_redundancy = num_redundant_experts
         if configured_redundancy and upstream_redundancy not in (0, configured_redundancy):

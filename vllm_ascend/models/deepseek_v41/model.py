@@ -31,6 +31,7 @@ from vllm.distributed import (
 )
 from vllm.distributed.utils import get_pp_indices
 from vllm.forward_context import get_forward_context, is_forward_context_available
+from vllm.logger import init_logger
 from vllm.model_executor.layers.activation import SiluAndMul, SiluAndMulWithClamp
 from vllm.model_executor.layers.fused_moe import (
     FusedMoEFactory,
@@ -73,6 +74,12 @@ from vllm_ascend.attention.dsa_v41 import (
 from vllm_ascend.core.kv_cache_interface import resolve_bounded_replay
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.distributed.eplb.static_placement import (
+    StaticPlacementMapping,
+    build_static_placement_mapping,
+    install_logical_to_physical,
+    load_static_placement,
+)
 from vllm_ascend.models.common.ops.sequence_parallel import (
     sp_all_gather,
     sp_padding_mask,
@@ -132,6 +139,8 @@ from .engram.parallel import gather_engram_hashes, resolve_dp_shared_memory
 from .engram.shared_pool import rollback_shared_engram
 from .engram_lifecycle import close_engram_on_init_failure
 from .indexer import DeepseekV41Indexer
+
+logger = init_logger(__name__)
 
 
 def _retain_local_engram_tables(model):
@@ -2302,14 +2311,50 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
 
         # Params for weights, fp8 weight scales, fp8 activation scales
         # (param_name, weight_name, expert_id, shard_id)
-        expert_params_mapping = fused_moe_make_expert_params_mapping(
-            self.model,
-            ckpt_gate_proj_name="gate_proj",
-            ckpt_down_proj_name="down_proj",
-            ckpt_up_proj_name="up_proj",
-            num_experts=self.config.n_routed_experts + (self.config.n_shared_experts if fuse_shared_experts else 0),
-            num_redundant_experts=self.num_redundant_experts,
-        )
+        def build_expert_params_mapping():
+            return fused_moe_make_expert_params_mapping(
+                self.model,
+                ckpt_gate_proj_name="gate_proj",
+                ckpt_down_proj_name="down_proj",
+                ckpt_up_proj_name="up_proj",
+                num_experts=self.config.n_routed_experts + (self.config.n_shared_experts if fuse_shared_experts else 0),
+                num_redundant_experts=self.num_redundant_experts,
+            )
+
+        default_expert_params_mapping = build_expert_params_mapping()
+        expert_params_mapping = StaticPlacementMapping(default_expert_params_mapping, {})
+        # Static expert placement: with `additional_config.eplb_config.expert_map_path` set,
+        # each layer's experts load into the slots the table asks for and the router maps
+        # logical expert ids there. A permutation only -- no extra expert slots, buffers or
+        # runtime rearrangement (see vllm_ascend/distributed/eplb/static_placement.py).
+        static_placement_path = get_ascend_config().eplb_config.expert_map_path
+        if static_placement_path is not None:
+            if self.num_redundant_experts:
+                raise ValueError(
+                    "Static expert placement (eplb_config.expert_map_path) places the existing experts; "
+                    f"set num_redundant_experts=0, got {self.num_redundant_experts}."
+                )
+            static_placements = load_static_placement(
+                static_placement_path,
+                num_experts=self.config.n_routed_experts,
+                ep_size=get_ep_group().world_size,
+                num_moe_layers=len(self.moe_layers),
+            )
+            expert_params_mapping = build_static_placement_mapping(
+                default_expert_params_mapping,
+                static_placements,
+                build_expert_params_mapping,
+            )
+            remapped_layers = install_logical_to_physical(
+                [moe_layer.routed_experts for moe_layer in self.moe_layers],
+                static_placements,
+            )
+            logger.info(
+                "Static expert placement %s: %d of %d MoE layers remapped.",
+                static_placement_path,
+                remapped_layers,
+                len(static_placements),
+            )
 
         params_dict = dict(self.named_parameters())
         loaded_params: set[str] = set()
@@ -2468,7 +2513,7 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
                     # Use expert_params_mapping to locate the destination
                     # param and delegate to its expert-aware weight_loader
                     # with expert_id.
-                    for mapping in expert_params_mapping:
+                    for mapping in expert_params_mapping.for_weight_name(chunk_name):
                         param_name, weight_name, expert_id, shard_id = mapping
                         if weight_name not in chunk_name:
                             continue

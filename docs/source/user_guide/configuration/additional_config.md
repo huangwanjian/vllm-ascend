@@ -146,7 +146,7 @@ Both warmups run on a background thread during weight loading. The worker waits 
 
 **eplb_config**
 
-Accepts `load_collection_phase` and `stair_config`. Configure upstream EPLB
+Accepts `expert_map_path`, `load_collection_phase` and `stair_config`. Configure upstream EPLB
 through `--enable-eplb` and `--eplb-config`. Ascend uses the STAIR policy by
 default and moves expert weights asynchronously over HIXL when it is available
 on every EPLB rank, falling back to Gloo CPU staging otherwise. Select
@@ -155,14 +155,17 @@ See the
 [EPLB tuning suggestions table](../feature_guide/expert_parallelism_load_balancer.md#tuning-suggestions)
 for the advanced STAIR fields and their defaults.
 
-The legacy `dynamic_eplb`, `expert_map_path`, `expert_heat_collection_interval`,
+The legacy `dynamic_eplb`, `expert_heat_collection_interval`,
 `algorithm_execution_interval`, `expert_map_record_path`,
 `num_redundant_experts`, `eplb_policy_type`, and `eplb_heat_collection_stage`
 fields configured the Model Runner V1 EPLB implementation, which has been
 removed. Model Runner V2 uses the upstream EPLB settings. The legacy fields are still parsed and validated at startup.
+`expert_map_path` is the exception: it selects the static expert placement
+described below and is read by the Model Runner V2 DeepSeek-V4.1 loader.
 
 | Name | Type | Default | Description |
 | ---- | ---- | ------- | ----------- |
+| `expert_map_path` | str | `None` | Path to a static expert placement JSON. Each MoE layer's experts load directly into the listed rank and slot, and routing maps logical expert ids there; the table must be a permutation of all experts, so per-rank expert counts and buffers are unchanged. Nothing is rearranged at runtime and no extra memory is used. See [Static expert placement](../feature_guide/expert_parallelism_load_balancer.md#static-expert-placement). |
 | `load_collection_phase` | str | `"all"` | Select `"all"`, `"prefill"`, or `"decode"` load submission. Only effective with the STAIR policy; a value other than `"all"` requires `--enable-eplb`. Any batch containing a prefill request is classified entirely as prefill. |
 | `stair_config` | dict | `{}` | Advanced STAIR policy tuning. See the [EPLB tuning suggestions table](../feature_guide/expert_parallelism_load_balancer.md#tuning-suggestions) for all fields, defaults, and ranges. |
 

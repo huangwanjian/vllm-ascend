@@ -26,8 +26,36 @@ asynchronous worker, and rearrangement lifecycle. Ascend adds the STAIR policy
 (the default policy on Ascend), the HIXL and Gloo movement adapters, and the
 `load_collection_phase` extension.
 
-The legacy vLLM Ascend dynamic, recording, and static EPLB modes belonged to
-Model Runner V1 and have been removed.
+The legacy vLLM Ascend dynamic and recording EPLB modes belonged to Model
+Runner V1 and have been removed.
+
+#### Static expert placement
+
+`additional_config.eplb_config.expert_map_path` picks a JSON table that places
+each routed expert on a chosen rank and slot at load time. It is not EPLB: no
+expert is added or removed (the table is a permutation of all experts), weights
+load straight into the permuted slots, routing maps logical expert ids there,
+and nothing moves afterwards, so it needs no movement buffers and no extra
+memory. The table format is the one the removed Model Runner V1 static mode
+used:
+
+```json
+{"moe_layer_count": 40,
+ "layer_list": [{"device_list": [{"device_expert": [0, 1, 2, "..."]}]}]}
+```
+
+`layer_list[i].device_list[r].device_expert[s]` is the logical expert in slot
+`s` of expert-parallel rank `r` of MoE layer `i`; layers the table does not
+cover keep the default order. A useful placement groups each layer's busiest
+experts into the same slot: the A2 MegaMoe kernel dispatches by slot, so an
+expert that shares its slot with the other hot experts of the layer costs less
+cross-rank synchronization. Because only slots change, outputs are unchanged.
+
+```bash
+vllm serve <model> --additional-config '{"eplb_config": {"expert_map_path": "/path/placement.json"}}'
+```
+
+Currently honored by the DeepSeek-V4.1 loader on Model Runner V2.
 
 ### Constraints and Limitations
 
