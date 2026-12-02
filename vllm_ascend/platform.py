@@ -101,7 +101,9 @@ _MINIMAX_M3_ARCHITECTURES = frozenset(
         "MiniMaxM3SparseForConditionalGeneration",
     }
 )
-_V2_EPLB_CONFIG_FIELDS = frozenset({"load_collection_phase", "stair_config"})
+# `expert_map_path` is not EPLB runtime state: it selects the static expert placement that the
+# DeepSeek-V4.1 loader applies once, while weights load (distributed/eplb/static_placement.py).
+_V2_EPLB_CONFIG_FIELDS = frozenset({"expert_map_path", "load_collection_phase", "stair_config"})
 _V2_STAIR_CONFIG_FIELDS = frozenset(StairConfig.__dataclass_fields__)
 
 _DEVICE_VISIBILITY_ENV_VAR = "ASCEND_RT_VISIBLE_DEVICES"
